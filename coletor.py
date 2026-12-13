@@ -17,6 +17,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import feedparser
 import httpx
@@ -25,6 +26,8 @@ USER_AGENT = "rss-continuo/0.1"
 TOLERANCIA = timedelta(minutes=5)
 JANELA_HORARIO_FIXO = timedelta(minutes=30)
 FATOR_CRESCIMENTO = 1.5
+BRASILIA = ZoneInfo("America/Sao_Paulo")
+DIAS_MINIMOS_RITMO = 3
 PARAMETROS_RASTREIO = {"fbclid", "gclid", "mc_cid", "mc_eid", "_ga", "ref"}
 
 SCHEMA = """
@@ -55,6 +58,7 @@ CREATE TABLE IF NOT EXISTS consulta (
     novos INTEGER,
     em_comum_anterior INTEGER,
     janela_min REAL,
+    ritmo_itens_hora REAL,
     proximo_intervalo INTEGER,
     arquivo_bruto TEXT
 );
@@ -84,6 +88,7 @@ CREATE TABLE IF NOT EXISTS execucao (
 );
 CREATE INDEX IF NOT EXISTS consulta_fonte ON consulta (fonte_id, iniciada_em);
 CREATE INDEX IF NOT EXISTS item_primeira_vez ON item (primeira_vez_visto);
+CREATE INDEX IF NOT EXISTS item_fonte_publicado ON item (fonte_id, publicado_em);
 CREATE INDEX IF NOT EXISTS consulta_item_item ON consulta_item (item_id);
 """
 
@@ -116,6 +121,8 @@ def abrir_banco(caminho: Path) -> sqlite3.Connection:
     banco.executescript(SCHEMA)
     if "retry_ate" not in {coluna[1] for coluna in banco.execute("PRAGMA table_info(fonte)")}:
         banco.execute("ALTER TABLE fonte ADD COLUMN retry_ate TEXT")
+    if "ritmo_itens_hora" not in {coluna[1] for coluna in banco.execute("PRAGMA table_info(consulta)")}:
+        banco.execute("ALTER TABLE consulta ADD COLUMN ritmo_itens_hora REAL")
     return banco
 
 
@@ -198,12 +205,49 @@ def retry_after(valor: str | None, agora: datetime) -> datetime | None:
     if not valor:
         return None
     valor = valor.strip()
-    if valor.isdigit():
-        return agora + timedelta(seconds=int(valor))
     try:
-        return parsedate_to_datetime(valor).astimezone(timezone.utc)
-    except (TypeError, ValueError):
+        if valor.isdecimal():
+            return agora + timedelta(seconds=int(valor))
+        data = parsedate_to_datetime(valor)
+        return data.astimezone(timezone.utc) if data.tzinfo else data.replace(tzinfo=timezone.utc)
+    except (OverflowError, TypeError, ValueError):
         return None
+
+
+def ritmo_publicacao(banco: sqlite3.Connection, fonte: sqlite3.Row, agora: datetime) -> float | None:
+    local = agora.astimezone(BRASILIA)
+    dia_semana = local.weekday()
+    hora = local.replace(minute=0, second=0, microsecond=0)
+    margem = timedelta(minutes=fonte["intervalo_max"] + 30)
+    dias_comparaveis = []
+    mesmo_dia_semana = []
+    for dias in range(1, 29):
+        inicio = hora - timedelta(days=dias)
+        if (inicio.weekday() < 5) != (dia_semana < 5):
+            continue
+        fim = inicio + timedelta(hours=1)
+        antes, depois = banco.execute(
+            """SELECT MAX(iniciada_em) FILTER (WHERE iniciada_em <= ?),
+                      MIN(iniciada_em) FILTER (WHERE iniciada_em >= ?)
+               FROM consulta
+               WHERE fonte_id = ? AND iniciada_em BETWEEN ? AND ?
+                 AND status_http IN (200, 304) AND erro IS NULL""",
+            (iso(inicio), iso(fim), fonte["id"], iso(inicio - margem), iso(fim + margem)),
+        ).fetchone()
+        if antes is None or depois is None or de_iso(depois) - de_iso(antes) > margem:
+            continue
+        (itens,) = banco.execute(
+            """SELECT COUNT(*) FROM item
+               WHERE fonte_id = ? AND publicado_em >= ? AND publicado_em < ?""",
+            (fonte["id"], iso(inicio), iso(fim)),
+        ).fetchone()
+        dias_comparaveis.append(itens)
+        if inicio.weekday() == dia_semana:
+            mesmo_dia_semana.append(itens)
+    amostra = mesmo_dia_semana if len(mesmo_dia_semana) >= DIAS_MINIMOS_RITMO else dias_comparaveis
+    if len(amostra) >= DIAS_MINIMOS_RITMO and sum(amostra):
+        return sum(amostra) / len(amostra)
+    return None
 
 
 def data_entrada(entrada) -> datetime | None:
@@ -221,20 +265,21 @@ def gravar_bruto(dir_bruto: Path, fonte_id: str, agora: datetime, corpo: bytes) 
     return relativo.as_posix()
 
 
-def itens_consulta_anterior(banco: sqlite3.Connection, fonte_id: str) -> set[int] | None:
+def itens_consulta_anterior(banco: sqlite3.Connection, fonte_id: str) -> list[int] | None:
     linha = banco.execute(
-        """SELECT id FROM consulta WHERE fonte_id = ? AND status_http = 200 AND erro IS NULL
+        """SELECT id FROM consulta WHERE fonte_id = ? AND status_http = 200
+             AND erro IS NULL AND itens IS NOT NULL
            ORDER BY id DESC LIMIT 1""",
         (fonte_id,),
     ).fetchone()
     if linha is None:
         return None
-    return {
+    return [
         r[0]
         for r in banco.execute(
-            "SELECT item_id FROM consulta_item WHERE consulta_id = ?", (linha[0],)
+            "SELECT item_id FROM consulta_item WHERE consulta_id = ? ORDER BY posicao", (linha[0],)
         )
-    }
+    ]
 
 
 def consultar(
@@ -274,10 +319,13 @@ def consultar(
         registro["arquivo_bruto"] = gravar_bruto(dir_bruto, fonte["id"], agora, corpo)
 
     if resposta.status_code == 304:
-        anteriores = itens_consulta_anterior(banco, fonte["id"])
-        vistos = sorted(anteriores) if anteriores is not None else None
+        vistos = itens_consulta_anterior(banco, fonte["id"])
         if vistos is not None:
             registro.update(itens=len(vistos), novos=0, em_comum_anterior=len(vistos))
+            banco.executemany(
+                "UPDATE item SET ultima_vez_visto = ? WHERE id = ?",
+                ((iso(agora), item_id) for item_id in vistos),
+            )
         registro["proximo_intervalo"] = proximo_intervalo(
             fonte["intervalo_atual"], fonte["intervalo_min"], fonte["intervalo_max"],
             janela_min=None, em_comum=None, novos=None, nao_modificado=True,
@@ -289,8 +337,9 @@ def consultar(
         return _encerrar(banco, fonte, registro, agora, espera)
 
     feed = feedparser.parse(corpo)
-    if not feed.entries and feed.bozo:
-        registro["erro"] = f"feed inválido: {feed.get('bozo_exception')}"
+    if not feed.version or (not feed.entries and feed.bozo):
+        detalhe = feed.get("bozo_exception") or "resposta não identificada como RSS ou Atom"
+        registro["erro"] = f"feed inválido: {detalhe}"
         return _encerrar(banco, fonte, registro, agora, espera)
 
     anteriores = itens_consulta_anterior(banco, fonte["id"])
@@ -331,15 +380,18 @@ def consultar(
             vistos.append(item_id)
 
     janela = (max(datas) - min(datas)).total_seconds() / 60 if len(datas) > 1 else None
-    em_comum = len(anteriores & set(vistos)) if anteriores is not None else None
+    em_comum = len(set(anteriores).intersection(vistos)) if anteriores is not None else None
+    ritmo = ritmo_publicacao(banco, fonte, agora) if novos and em_comum != 0 else None
+    janela_esperada = len(vistos) * 60 / ritmo if ritmo else janela
     registro.update(
         itens=len(vistos),
         novos=novos,
         em_comum_anterior=em_comum,
         janela_min=round(janela, 1) if janela is not None else None,
+        ritmo_itens_hora=round(ritmo, 2) if ritmo is not None else None,
         proximo_intervalo=proximo_intervalo(
             fonte["intervalo_atual"], fonte["intervalo_min"], fonte["intervalo_max"],
-            janela_min=janela, em_comum=em_comum, novos=novos if anteriores is not None else None,
+            janela_min=janela_esperada, em_comum=em_comum, novos=novos if anteriores is not None else None,
             nao_modificado=False,
         ),
     )

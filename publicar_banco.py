@@ -17,6 +17,8 @@ def publicar(origem: Path, destino: Path) -> None:
         banco.execute("VACUUM INTO ?", (str(destino),))
     copia = sqlite3.connect(destino)
     copia.execute("UPDATE item SET conteudo = NULL")
+    copia.execute("DROP TABLE IF EXISTS sitemap_item")
+    copia.execute("DROP TABLE IF EXISTS sitemap_leitura")
     copia.commit()
     copia.execute("PRAGMA journal_mode = DELETE")
     copia.execute(f"PRAGMA page_size = {TAMANHO_PAGINA}")

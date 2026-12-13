@@ -8,8 +8,10 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "7 * * * *"
-    - cron: "37 * * * *"
+    - cron: "7 * 13-19 12 *"
+    - cron: "37 * 13-19 12 *"
+    - cron: "17 3 19 12 *"
+    - cron: "47 3 19 12 *"
 
 concurrency:
   group: coleta
@@ -32,6 +34,8 @@ jobs:
       R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
       BUCKET: rss-continuo
       BUCKET_PUB: rss-continuo-pub
+      PILOTO_INICIO: "2026-12-13T17:49:35Z"
+      PILOTO_FIM: "2026-12-19T03:00:00Z"
     steps:
       - name: Identificar horário agendado
         id: janela
@@ -47,9 +51,14 @@ jobs:
             slot=$(((criado - segundo) / 3600 * 3600 + segundo))
             agendada=$(date -u -d "@$slot" +%FT%TZ)
             echo "Horário agendado estimado: $agendada"
-            if [ "$slot" -ge "$(date -u -d '2026-12-19 03:00:00' +%s)" ]; then
-              echo 'Piloto encerrado.'
-              echo 'encerrado=true' >> "$GITHUB_OUTPUT"
+            fim=$(date -u -d "$PILOTO_FIM" +%s)
+            if [ "$slot" -ge "$fim" ]; then
+              if [[ "$minuto" =~ ^(17|47)$ && "$slot" -lt $((fim + 3600)) ]]; then
+                echo 'analise=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'Piloto encerrado.'
+                echo 'encerrado=true' >> "$GITHUB_OUTPUT"
+              fi
             fi
             echo "agendada=$agendada" >> "$GITHUB_OUTPUT"
           fi
@@ -71,7 +80,7 @@ jobs:
           fi
 
       - name: Coletar
-        if: steps.janela.outputs.encerrado != 'true'
+        if: steps.janela.outputs.encerrado != 'true' && steps.janela.outputs.analise != 'true'
         env:
           AGENDADA: ${{ steps.janela.outputs.agendada }}
           TODAS: ${{ inputs.todas }}
@@ -80,6 +89,14 @@ jobs:
           if [ -n "$AGENDADA" ]; then args+=(--agendada-para "$AGENDADA"); fi
           if [ "$TODAS" = true ]; then args+=(--todas); fi
           uv run --frozen --no-dev python coletor.py --db dados/rss.db --fontes fontes.json --bruto dados/bruto "${args[@]}"
+
+      - name: Registrar sitemaps
+        if: >-
+          steps.janela.outputs.encerrado != 'true' &&
+          (github.event_name == 'workflow_dispatch' || steps.janela.outputs.analise == 'true' ||
+           endsWith(steps.janela.outputs.agendada, 'T03:07:00Z') ||
+           endsWith(steps.janela.outputs.agendada, 'T13:07:00Z'))
+        run: uv run --frozen --no-dev python sitemaps.py --db dados/rss.db --fontes fontes.json
 
       - name: Enviar respostas brutas e banco
         if: steps.janela.outputs.encerrado != 'true'
@@ -95,3 +112,9 @@ jobs:
           uv run --frozen --no-dev python publicar_banco.py dados/rss.db dados/rss-pub.db
           aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/rss.db" --endpoint-url "$R2_ENDPOINT"
           aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/versoes/$(date -u +%F).db" --endpoint-url "$R2_ENDPOINT"
+
+      - name: Gravar análise final no R2 privado
+        if: steps.janela.outputs.analise == 'true'
+        run: |
+          uv run --frozen --no-dev python analisar.py dados/rss.db --inicio "$PILOTO_INICIO" --fim "$PILOTO_FIM" > dados/analise.json
+          aws s3 cp dados/analise.json "s3://$BUCKET/analises/piloto-2026-12-13.json" --endpoint-url "$R2_ENDPOINT"

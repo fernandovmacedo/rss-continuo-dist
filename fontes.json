@@ -5,6 +5,10 @@
       "id": "g1",
       "nome": "g1",
       "url": "https://g1.globo.com/rss/g1/",
+      "sitemap": {
+        "url": "https://g1.globo.com/sitemap/g1/sitemap.xml",
+        "indice_diario": true
+      },
       "intervalo_min": 30,
       "intervalo_max": 180
     },
@@ -12,6 +16,7 @@
       "id": "metropoles",
       "nome": "Metrópoles",
       "url": "https://www.metropoles.com/feed",
+      "sitemap": {"url": "https://www.metropoles.com/sitemap/google-news.xml"},
       "intervalo_min": 30,
       "intervalo_max": 180
     },
@@ -26,6 +31,7 @@
       "id": "jornal-opcao",
       "nome": "Jornal Opção",
       "url": "https://www.jornalopcao.com.br/feed/",
+      "sitemap": {"url": "https://www.jornalopcao.com.br/sitemap-news.xml"},
       "intervalo_min": 30,
       "intervalo_max": 180
     },
