@@ -48,25 +48,16 @@ jobs:
             echo 'Use o horário nominal UTC no formato AAAA-MM-DDTHH:MM:SSZ.' >&2
             exit 1
           fi
-          minuto=$(date -u -d "@$slot" +%M)
           echo "Horário nominal do Cloudflare Cron Trigger: $agendada"
           fim=$(date -u -d "$PILOTO_FIM" +%s)
-          if [ "$slot" -ge "$fim" ]; then
-            if [[ "$minuto" =~ ^(17|47)$ && "$slot" -lt $((fim + 3600)) ]]; then
-              echo 'analise=true' >> "$GITHUB_OUTPUT"
-            else
-              echo 'Piloto encerrado.'
-              echo 'encerrado=true' >> "$GITHUB_OUTPUT"
-            fi
+          if [ "$slot" -ge "$fim" ] && [ "$slot" -lt $((fim + 3600)) ]; then
+            echo 'analise=true' >> "$GITHUB_OUTPUT"
           fi
           echo "agendada=$agendada" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
-        if: steps.janela.outputs.encerrado != 'true'
       - uses: astral-sh/setup-uv@v6
-        if: steps.janela.outputs.encerrado != 'true'
 
       - name: Baixar banco
-        if: steps.janela.outputs.encerrado != 'true'
         run: |
           mkdir -p dados
           if aws s3api head-object --bucket "$BUCKET" --key rss.db --endpoint-url "$R2_ENDPOINT" > /dev/null 2> erro.txt; then
@@ -78,7 +69,6 @@ jobs:
           fi
 
       - name: Coletar
-        if: steps.janela.outputs.encerrado != 'true' && steps.janela.outputs.analise != 'true'
         env:
           AGENDADA: ${{ steps.janela.outputs.agendada }}
           TODAS: ${{ inputs.todas }}
@@ -90,14 +80,12 @@ jobs:
 
       - name: Registrar sitemaps
         if: >-
-          steps.janela.outputs.encerrado != 'true' &&
-          (steps.janela.outputs.agendada == '' || steps.janela.outputs.analise == 'true' ||
-           endsWith(steps.janela.outputs.agendada, 'T03:07:00Z') ||
-           endsWith(steps.janela.outputs.agendada, 'T13:07:00Z'))
+          steps.janela.outputs.agendada == '' || steps.janela.outputs.analise == 'true' ||
+          endsWith(steps.janela.outputs.agendada, 'T03:07:00Z') ||
+          endsWith(steps.janela.outputs.agendada, 'T13:07:00Z')
         run: uv run --frozen --no-dev python sitemaps.py --db dados/rss.db --fontes fontes.json
 
       - name: Enviar respostas brutas e banco
-        if: steps.janela.outputs.encerrado != 'true'
         run: |
           if [ -d dados/bruto ]; then
             aws s3 cp dados/bruto "s3://$BUCKET/bruto/" --recursive --endpoint-url "$R2_ENDPOINT"
@@ -105,7 +93,6 @@ jobs:
           aws s3 cp dados/rss.db "s3://$BUCKET/rss.db" --endpoint-url "$R2_ENDPOINT"
 
       - name: Publicar cópia do banco
-        if: steps.janela.outputs.encerrado != 'true'
         run: |
           uv run --frozen --no-dev python publicar_banco.py dados/rss.db dados/rss-pub.db
           aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/rss.db" --endpoint-url "$R2_ENDPOINT"
