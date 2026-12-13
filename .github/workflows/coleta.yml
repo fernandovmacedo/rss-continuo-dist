@@ -11,18 +11,11 @@ on:
         description: Horário nominal UTC enviado pelo Cron Trigger
         type: string
         required: false
-  schedule:
-    - cron: "7 * 13-19 12 *"
-    - cron: "37 * 13-19 12 *"
-    - cron: "17 3 19 12 *"
-    - cron: "47 3 19 12 *"
-
 concurrency:
   group: coleta
   cancel-in-progress: false
 
 permissions:
-  actions: read
   contents: read
 
 jobs:
@@ -44,30 +37,19 @@ jobs:
       - name: Identificar horário agendado
         id: janela
         env:
-          GH_TOKEN: ${{ github.token }}
-          CRON: ${{ github.event.schedule }}
           HORARIO_WORKER: ${{ inputs.agendada_para }}
         run: |
-          if [ -n "$HORARIO_WORKER" ]; then
-            slot=$(date -u -d "$HORARIO_WORKER" +%s)
-            agendada=$(date -u -d "@$slot" +%FT%TZ)
-            if [ "$agendada" != "$HORARIO_WORKER" ]; then
-              echo 'Use o horário nominal UTC no formato AAAA-MM-DDTHH:MM:SSZ.' >&2
-              exit 1
-            fi
-            minuto=$(date -u -d "@$slot" +%M)
-            echo "Horário nominal do Cloudflare Cron Trigger: $agendada"
-          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            criado_em=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-            minuto=${CRON%% *}
-            criado=$(date -u -d "$criado_em" +%s)
-            segundo=$((10#$minuto * 60))
-            slot=$(((criado - segundo) / 3600 * 3600 + segundo))
-            agendada=$(date -u -d "@$slot" +%FT%TZ)
-            echo "Horário agendado estimado: $agendada"
-          else
+          if [ -z "$HORARIO_WORKER" ]; then
             exit 0
           fi
+          slot=$(date -u -d "$HORARIO_WORKER" +%s)
+          agendada=$(date -u -d "@$slot" +%FT%TZ)
+          if [ "$agendada" != "$HORARIO_WORKER" ]; then
+            echo 'Use o horário nominal UTC no formato AAAA-MM-DDTHH:MM:SSZ.' >&2
+            exit 1
+          fi
+          minuto=$(date -u -d "@$slot" +%M)
+          echo "Horário nominal do Cloudflare Cron Trigger: $agendada"
           fim=$(date -u -d "$PILOTO_FIM" +%s)
           if [ "$slot" -ge "$fim" ]; then
             if [[ "$minuto" =~ ^(17|47)$ && "$slot" -lt $((fim + 3600)) ]]; then
