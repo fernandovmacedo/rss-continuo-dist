@@ -50,7 +50,7 @@ jobs:
           fi
           echo "Horário nominal do Cloudflare Cron Trigger: $agendada"
           fim=$(date -u -d "$PILOTO_FIM" +%s)
-          if [ "$slot" -ge "$fim" ] && [ "$slot" -lt $((fim + 3600)) ]; then
+          if [ "$slot" -ge "$fim" ] && [ "$slot" -lt $((fim + 7200)) ] && [[ "$agendada" == *:07:00Z ]]; then
             echo 'analise=true' >> "$GITHUB_OUTPUT"
           fi
           echo "agendada=$agendada" >> "$GITHUB_OUTPUT"

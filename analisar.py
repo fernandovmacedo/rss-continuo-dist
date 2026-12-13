@@ -4,7 +4,7 @@ import argparse
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 
@@ -119,12 +119,14 @@ def agenda(banco: sqlite3.Connection, inicio: datetime, fim: datetime) -> dict:
         "SELECT agendada_para, iniciada_em FROM execucao WHERE agendada_para >= ? AND agendada_para < ?",
         (iso(inicio), iso(fim)),
     ))
-    slot = inicio.replace(minute=7, second=0, microsecond=0)
+    slot = inicio.astimezone(timezone.utc).replace(minute=7, second=0, microsecond=0)
     while slot < inicio:
         slot += timedelta(minutes=30)
     faltantes = []
     while slot < fim:
-        if iso(slot) not in execucoes:
+        # A rodada das :37 fica fora de 03h–09h UTC, conforme o cron do Worker.
+        previsto = slot.minute == 7 or not 3 <= slot.hour < 9
+        if previsto and iso(slot) not in execucoes:
             faltantes.append(iso(slot))
         slot += timedelta(minutes=30)
     atrasos = [(de_iso(real) - de_iso(prevista)).total_seconds() for prevista, real in execucoes.items()]
