@@ -1,0 +1,63 @@
+name: coleta
+
+on:
+  workflow_dispatch:
+    inputs:
+      todas:
+        description: Consultar todas as fontes, vencidas ou não
+        type: boolean
+        default: false
+  # Desligado até o início do piloto.
+  # schedule:
+  #   - cron: "7,37 * * * *"
+
+concurrency:
+  group: coleta
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  coletar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+      AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+      R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+      BUCKET: rss-continuo
+      BUCKET_PUB: rss-continuo-pub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Baixar banco
+        run: |
+          mkdir -p dados
+          if aws s3api head-object --bucket "$BUCKET" --key rss.db --endpoint-url "$R2_ENDPOINT" > /dev/null 2> erro.txt; then
+            aws s3 cp "s3://$BUCKET/rss.db" dados/rss.db --endpoint-url "$R2_ENDPOINT"
+          elif grep -q "404" erro.txt; then
+            echo "Banco ainda não existe; será criado."
+          else
+            cat erro.txt; exit 1
+          fi
+
+      - name: Coletar
+        run: uv run --frozen --no-dev python coletor.py --db dados/rss.db --fontes fontes.json --bruto dados/bruto ${{ inputs.todas && '--todas' || '' }}
+
+      - name: Enviar respostas brutas e banco
+        run: |
+          if [ -d dados/bruto ]; then
+            aws s3 cp dados/bruto "s3://$BUCKET/bruto/" --recursive --endpoint-url "$R2_ENDPOINT"
+          fi
+          aws s3 cp dados/rss.db "s3://$BUCKET/rss.db" --endpoint-url "$R2_ENDPOINT"
+
+      - name: Publicar cópia do banco
+        run: |
+          uv run --frozen --no-dev python publicar_banco.py dados/rss.db dados/rss-pub.db
+          aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/rss.db" --endpoint-url "$R2_ENDPOINT"
+          aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/versoes/$(date -u +%F).db" --endpoint-url "$R2_ENDPOINT"

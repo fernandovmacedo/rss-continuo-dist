@@ -1,0 +1,406 @@
+"""Coleta feeds RSS vencidos, grava no SQLite e calcula o próximo intervalo.
+
+Uso: python coletor.py --db dados/rss.db --fontes fontes.json --bruto dados/bruto
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import gzip
+import json
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import feedparser
+import httpx
+
+USER_AGENT = "rss-continuo/0.1"
+TOLERANCIA = timedelta(minutes=5)
+JANELA_HORARIO_FIXO = timedelta(minutes=30)
+FATOR_CRESCIMENTO = 1.5
+PARAMETROS_RASTREIO = {"fbclid", "gclid", "mc_cid", "mc_eid", "_ga", "ref"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS fonte (
+    id TEXT PRIMARY KEY,
+    nome TEXT NOT NULL,
+    url TEXT NOT NULL,
+    intervalo_min INTEGER NOT NULL,
+    intervalo_max INTEGER NOT NULL,
+    intervalo_atual INTEGER,
+    proxima_consulta TEXT,
+    etag TEXT,
+    last_modified TEXT,
+    ativa INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS consulta (
+    id INTEGER PRIMARY KEY,
+    fonte_id TEXT NOT NULL REFERENCES fonte(id),
+    motivo TEXT NOT NULL,
+    agendada_para TEXT,
+    iniciada_em TEXT NOT NULL,
+    duracao_ms INTEGER,
+    status_http INTEGER,
+    erro TEXT,
+    bytes INTEGER,
+    itens INTEGER,
+    novos INTEGER,
+    em_comum_anterior INTEGER,
+    janela_min REAL,
+    proximo_intervalo INTEGER,
+    arquivo_bruto TEXT
+);
+CREATE TABLE IF NOT EXISTS item (
+    id INTEGER PRIMARY KEY,
+    fonte_id TEXT NOT NULL REFERENCES fonte(id),
+    url TEXT NOT NULL,
+    url_original TEXT,
+    guid TEXT,
+    titulo TEXT,
+    publicado_em TEXT,
+    resumo TEXT,
+    conteudo TEXT,
+    primeira_vez_visto TEXT NOT NULL,
+    ultima_vez_visto TEXT NOT NULL,
+    UNIQUE (fonte_id, url)
+);
+CREATE TABLE IF NOT EXISTS consulta_item (
+    consulta_id INTEGER NOT NULL REFERENCES consulta(id),
+    item_id INTEGER NOT NULL REFERENCES item(id),
+    posicao INTEGER NOT NULL,
+    PRIMARY KEY (consulta_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS consulta_fonte ON consulta (fonte_id, iniciada_em);
+CREATE INDEX IF NOT EXISTS item_primeira_vez ON item (primeira_vez_visto);
+CREATE INDEX IF NOT EXISTS consulta_item_item ON consulta_item (item_id);
+"""
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def de_iso(texto: str) -> datetime:
+    return datetime.strptime(texto, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def normalizar_url(url: str) -> str:
+    """Chave de deduplicação: https, host minúsculo, sem fragmento e sem rastreio."""
+    partes = urlsplit(url.strip())
+    esquema = "https" if partes.scheme in ("http", "https") else partes.scheme
+    consulta = [
+        (k, v)
+        for k, v in parse_qsl(partes.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in PARAMETROS_RASTREIO
+    ]
+    return urlunsplit((esquema, partes.netloc.lower(), partes.path or "/", urlencode(consulta), ""))
+
+
+def abrir_banco(caminho: Path) -> sqlite3.Connection:
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    banco = sqlite3.connect(caminho)
+    banco.row_factory = sqlite3.Row
+    banco.execute("PRAGMA foreign_keys = ON")
+    banco.executescript(SCHEMA)
+    return banco
+
+
+def sincronizar_fontes(banco: sqlite3.Connection, fontes: list[dict]) -> None:
+    """Aplica a configuração sem apagar o estado de cada fonte."""
+    ids = [f["id"] for f in fontes]
+    for f in fontes:
+        banco.execute(
+            """INSERT INTO fonte (id, nome, url, intervalo_min, intervalo_max, ativa)
+               VALUES (?, ?, ?, ?, ?, 1)
+               ON CONFLICT (id) DO UPDATE SET nome = excluded.nome, url = excluded.url,
+                 intervalo_min = excluded.intervalo_min, intervalo_max = excluded.intervalo_max,
+                 ativa = 1""",
+            (f["id"], f["nome"], f["url"], f["intervalo_min"], f["intervalo_max"]),
+        )
+    banco.execute(
+        f"UPDATE fonte SET ativa = 0 WHERE id NOT IN ({','.join('?' * len(ids))})", ids
+    )
+    banco.commit()
+
+
+def em_horario_fixo(agora: datetime, horarios: list[str]) -> bool:
+    for h in horarios:
+        hora, minuto = map(int, h.split(":"))
+        inicio = agora.replace(hour=hora, minute=minuto, second=0, microsecond=0)
+        if inicio <= agora < inicio + JANELA_HORARIO_FIXO:
+            return True
+    return False
+
+
+def fontes_vencidas(
+    banco: sqlite3.Connection, agora: datetime, horarios_fixos: list[str], todas: bool
+) -> list[tuple[sqlite3.Row, str]]:
+    fixo = em_horario_fixo(agora, horarios_fixos)
+    vencidas = []
+    for fonte in banco.execute("SELECT * FROM fonte WHERE ativa = 1 ORDER BY id"):
+        if todas:
+            vencidas.append((fonte, "manual"))
+        elif fixo:
+            vencidas.append((fonte, "horario_fixo"))
+        elif fonte["proxima_consulta"] is None:
+            vencidas.append((fonte, "primeira"))
+        elif de_iso(fonte["proxima_consulta"]) <= agora + TOLERANCIA:
+            vencidas.append((fonte, "intervalo"))
+    return vencidas
+
+
+def proximo_intervalo(
+    atual: int | None,
+    minimo: int,
+    maximo: int,
+    *,
+    janela_min: float | None,
+    em_comum: int | None,
+    novos: int | None,
+    nao_modificado: bool,
+) -> int:
+    """Próximo intervalo em minutos.
+
+    Sem itens em comum com a consulta anterior: volta ao mínimo, pois itens podem ter
+    passado sem ser vistos. Sem novidade: cresce aos poucos. Nos demais casos: metade da
+    janela coberta pelo feed.
+    """
+    base = atual or minimo
+    if em_comum == 0:
+        alvo = minimo
+    elif nao_modificado or novos == 0:
+        alvo = base * FATOR_CRESCIMENTO
+    elif janela_min:
+        alvo = janela_min / 2
+    else:
+        alvo = base
+    return int(max(minimo, min(maximo, round(alvo))))
+
+
+def retry_after(valor: str | None, agora: datetime) -> datetime | None:
+    if not valor:
+        return None
+    valor = valor.strip()
+    if valor.isdigit():
+        return agora + timedelta(seconds=int(valor))
+    try:
+        return parsedate_to_datetime(valor).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def data_entrada(entrada) -> datetime | None:
+    estrutura = entrada.get("published_parsed") or entrada.get("updated_parsed")
+    if not estrutura:
+        return None
+    return datetime.fromtimestamp(calendar.timegm(estrutura), tz=timezone.utc)
+
+
+def gravar_bruto(dir_bruto: Path, fonte_id: str, agora: datetime, corpo: bytes) -> str:
+    relativo = Path(fonte_id) / agora.strftime("%Y-%m-%d") / f"{agora:%H%M%S}.xml.gz"
+    destino = dir_bruto / relativo
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    destino.write_bytes(gzip.compress(corpo))
+    return relativo.as_posix()
+
+
+def itens_consulta_anterior(banco: sqlite3.Connection, fonte_id: str) -> set[int] | None:
+    linha = banco.execute(
+        """SELECT id FROM consulta WHERE fonte_id = ? AND itens > 0
+           ORDER BY id DESC LIMIT 1""",
+        (fonte_id,),
+    ).fetchone()
+    if linha is None:
+        return None
+    return {
+        r[0]
+        for r in banco.execute(
+            "SELECT item_id FROM consulta_item WHERE consulta_id = ?", (linha[0],)
+        )
+    }
+
+
+def consultar(
+    banco: sqlite3.Connection,
+    cliente: httpx.Client,
+    fonte: sqlite3.Row,
+    motivo: str,
+    agora: datetime,
+    dir_bruto: Path,
+) -> dict:
+    cabecalhos = {}
+    if fonte["etag"]:
+        cabecalhos["If-None-Match"] = fonte["etag"]
+    if fonte["last_modified"]:
+        cabecalhos["If-Modified-Since"] = fonte["last_modified"]
+
+    registro = {
+        "fonte_id": fonte["id"],
+        "motivo": motivo,
+        "agendada_para": fonte["proxima_consulta"],
+        "iniciada_em": iso(agora),
+    }
+    inicio = time.monotonic()
+    try:
+        resposta = cliente.get(fonte["url"], headers=cabecalhos)
+    except httpx.HTTPError as erro:
+        registro.update(erro=f"{type(erro).__name__}: {erro}", duracao_ms=_ms(inicio))
+        return _encerrar(banco, fonte, registro, agora, None)
+
+    registro.update(status_http=resposta.status_code, duracao_ms=_ms(inicio))
+    espera = retry_after(resposta.headers.get("retry-after"), agora)
+
+    if resposta.status_code == 304:
+        registro["proximo_intervalo"] = proximo_intervalo(
+            fonte["intervalo_atual"], fonte["intervalo_min"], fonte["intervalo_max"],
+            janela_min=None, em_comum=None, novos=None, nao_modificado=True,
+        )
+        return _encerrar(banco, fonte, registro, agora, espera)
+
+    if resposta.status_code != 200:
+        registro["erro"] = f"HTTP {resposta.status_code}"
+        return _encerrar(banco, fonte, registro, agora, espera)
+
+    corpo = resposta.content
+    registro["bytes"] = len(corpo)
+    registro["arquivo_bruto"] = gravar_bruto(dir_bruto, fonte["id"], agora, corpo)
+    feed = feedparser.parse(corpo)
+    if not feed.entries and feed.bozo:
+        registro["erro"] = f"feed inválido: {feed.get('bozo_exception')}"
+        return _encerrar(banco, fonte, registro, agora, espera)
+
+    anteriores = itens_consulta_anterior(banco, fonte["id"])
+    vistos: list[int] = []
+    datas: list[datetime] = []
+    novos = 0
+    for entrada in feed.entries:
+        link = entrada.get("link") or entrada.get("id")
+        if not link:
+            continue
+        publicado = data_entrada(entrada)
+        if publicado:
+            datas.append(publicado)
+        conteudo = entrada.get("content") or []
+        cursor = banco.execute(
+            """INSERT INTO item (fonte_id, url, url_original, guid, titulo, publicado_em,
+                 resumo, conteudo, primeira_vez_visto, ultima_vez_visto)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (fonte_id, url) DO UPDATE SET ultima_vez_visto = excluded.ultima_vez_visto
+               RETURNING id, primeira_vez_visto""",
+            (
+                fonte["id"],
+                normalizar_url(link),
+                link,
+                entrada.get("id"),
+                entrada.get("title"),
+                iso(publicado) if publicado else None,
+                entrada.get("summary"),
+                conteudo[0].get("value") if conteudo else None,
+                iso(agora),
+                iso(agora),
+            ),
+        )
+        item_id, primeira = cursor.fetchone()
+        if primeira == iso(agora) and item_id not in vistos:
+            novos += 1
+        if item_id not in vistos:
+            vistos.append(item_id)
+
+    janela = (max(datas) - min(datas)).total_seconds() / 60 if len(datas) > 1 else None
+    em_comum = len(anteriores & set(vistos)) if anteriores is not None else None
+    registro.update(
+        itens=len(vistos),
+        novos=novos,
+        em_comum_anterior=em_comum,
+        janela_min=round(janela, 1) if janela is not None else None,
+        proximo_intervalo=proximo_intervalo(
+            fonte["intervalo_atual"], fonte["intervalo_min"], fonte["intervalo_max"],
+            janela_min=janela, em_comum=em_comum, novos=novos if anteriores is not None else None,
+            nao_modificado=False,
+        ),
+    )
+    banco.execute(
+        "UPDATE fonte SET etag = ?, last_modified = ? WHERE id = ?",
+        (resposta.headers.get("etag"), resposta.headers.get("last-modified"), fonte["id"]),
+    )
+    return _encerrar(banco, fonte, registro, agora, espera, vistos)
+
+
+def _ms(inicio: float) -> int:
+    return round((time.monotonic() - inicio) * 1000)
+
+
+def _encerrar(
+    banco: sqlite3.Connection,
+    fonte: sqlite3.Row,
+    registro: dict,
+    agora: datetime,
+    espera: datetime | None,
+    itens: list[int] | None = None,
+) -> dict:
+    intervalo = registro.get("proximo_intervalo") or fonte["intervalo_atual"] or fonte["intervalo_min"]
+    registro["proximo_intervalo"] = intervalo
+    proxima = agora + timedelta(minutes=intervalo)
+    if espera and espera > proxima:
+        proxima = espera
+    colunas = ", ".join(registro)
+    cursor = banco.execute(
+        f"INSERT INTO consulta ({colunas}) VALUES ({', '.join('?' * len(registro))})",
+        list(registro.values()),
+    )
+    consulta_id = cursor.lastrowid
+    for posicao, item_id in enumerate(itens or []):
+        banco.execute(
+            "INSERT INTO consulta_item (consulta_id, item_id, posicao) VALUES (?, ?, ?)",
+            (consulta_id, item_id, posicao),
+        )
+    banco.execute(
+        "UPDATE fonte SET intervalo_atual = ?, proxima_consulta = ? WHERE id = ?",
+        (intervalo, iso(proxima), fonte["id"]),
+    )
+    banco.commit()
+    return {**registro, "proxima_consulta": iso(proxima)}
+
+
+def coletar(
+    banco: sqlite3.Connection,
+    config: dict,
+    cliente: httpx.Client,
+    dir_bruto: Path,
+    agora: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    todas: bool = False,
+) -> list[dict]:
+    sincronizar_fontes(banco, config["fontes"])
+    vencidas = fontes_vencidas(banco, agora(), config.get("horarios_fixos_utc", []), todas)
+    return [consultar(banco, cliente, f, motivo, agora(), dir_bruto) for f, motivo in vencidas]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--fontes", type=Path, required=True)
+    parser.add_argument("--bruto", type=Path, required=True)
+    parser.add_argument("--todas", action="store_true", help="consulta todas as fontes ativas")
+    args = parser.parse_args(argv)
+
+    config = json.loads(args.fontes.read_text(encoding="utf-8"))
+    banco = abrir_banco(args.db)
+    with httpx.Client(
+        headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=30
+    ) as cliente:
+        resultados = coletar(banco, config, cliente, args.bruto, todas=args.todas)
+    banco.close()
+    json.dump(resultados, sys.stdout, ensure_ascii=False, indent=2)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,40 @@
+{
+  "horarios_fixos_utc": [],
+  "fontes": [
+    {
+      "id": "g1",
+      "nome": "g1",
+      "url": "https://g1.globo.com/rss/g1/",
+      "intervalo_min": 30,
+      "intervalo_max": 180
+    },
+    {
+      "id": "metropoles",
+      "nome": "Metrópoles",
+      "url": "https://www.metropoles.com/feed",
+      "intervalo_min": 30,
+      "intervalo_max": 180
+    },
+    {
+      "id": "tribuna-do-sertao",
+      "nome": "Tribuna do Sertão",
+      "url": "https://www.tribunadosertao.com.br/feed",
+      "intervalo_min": 30,
+      "intervalo_max": 180
+    },
+    {
+      "id": "jornal-opcao",
+      "nome": "Jornal Opção",
+      "url": "https://www.jornalopcao.com.br/feed/",
+      "intervalo_min": 30,
+      "intervalo_max": 180
+    },
+    {
+      "id": "poder360",
+      "nome": "Poder360",
+      "url": "https://www.poder360.com.br/feed/",
+      "intervalo_min": 30,
+      "intervalo_max": 180
+    }
+  ]
+}

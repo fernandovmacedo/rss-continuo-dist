@@ -1,0 +1,18 @@
+[project]
+name = "rss-continuo"
+version = "0.1.0"
+description = "Coleta contínua de feeds RSS com intervalo adaptativo"
+requires-python = ">=3.12"
+dependencies = [
+    "feedparser>=6.0.14",
+    "httpx>=0.29.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
