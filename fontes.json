@@ -1,5 +1,5 @@
 {
-  "horarios_fixos_utc": [],
+  "horarios_fixos_utc": ["13:07"],
   "fontes": [
     {
       "id": "g1",

@@ -7,15 +7,16 @@ on:
         description: Consultar todas as fontes, vencidas ou não
         type: boolean
         default: false
-  # Desligado até o início do piloto.
-  # schedule:
-  #   - cron: "7,37 * * * *"
+  schedule:
+    - cron: "7 * * * *"
+    - cron: "37 * * * *"
 
 concurrency:
   group: coleta
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -32,10 +33,33 @@ jobs:
       BUCKET: rss-continuo
       BUCKET_PUB: rss-continuo-pub
     steps:
+      - name: Identificar horário agendado
+        id: janela
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            criado_em=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+            minuto=${CRON%% *}
+            criado=$(date -u -d "$criado_em" +%s)
+            segundo=$((10#$minuto * 60))
+            slot=$(((criado - segundo) / 3600 * 3600 + segundo))
+            agendada=$(date -u -d "@$slot" +%FT%TZ)
+            echo "Horário agendado estimado: $agendada"
+            if [ "$slot" -ge "$(date -u -d '2026-12-19 03:00:00' +%s)" ]; then
+              echo 'Piloto encerrado.'
+              echo 'encerrado=true' >> "$GITHUB_OUTPUT"
+            fi
+            echo "agendada=$agendada" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.janela.outputs.encerrado != 'true'
       - uses: astral-sh/setup-uv@v6
+        if: steps.janela.outputs.encerrado != 'true'
 
       - name: Baixar banco
+        if: steps.janela.outputs.encerrado != 'true'
         run: |
           mkdir -p dados
           if aws s3api head-object --bucket "$BUCKET" --key rss.db --endpoint-url "$R2_ENDPOINT" > /dev/null 2> erro.txt; then
@@ -47,9 +71,18 @@ jobs:
           fi
 
       - name: Coletar
-        run: uv run --frozen --no-dev python coletor.py --db dados/rss.db --fontes fontes.json --bruto dados/bruto ${{ inputs.todas && '--todas' || '' }}
+        if: steps.janela.outputs.encerrado != 'true'
+        env:
+          AGENDADA: ${{ steps.janela.outputs.agendada }}
+          TODAS: ${{ inputs.todas }}
+        run: |
+          args=()
+          if [ -n "$AGENDADA" ]; then args+=(--agendada-para "$AGENDADA"); fi
+          if [ "$TODAS" = true ]; then args+=(--todas); fi
+          uv run --frozen --no-dev python coletor.py --db dados/rss.db --fontes fontes.json --bruto dados/bruto "${args[@]}"
 
       - name: Enviar respostas brutas e banco
+        if: steps.janela.outputs.encerrado != 'true'
         run: |
           if [ -d dados/bruto ]; then
             aws s3 cp dados/bruto "s3://$BUCKET/bruto/" --recursive --endpoint-url "$R2_ENDPOINT"
@@ -57,6 +90,7 @@ jobs:
           aws s3 cp dados/rss.db "s3://$BUCKET/rss.db" --endpoint-url "$R2_ENDPOINT"
 
       - name: Publicar cópia do banco
+        if: steps.janela.outputs.encerrado != 'true'
         run: |
           uv run --frozen --no-dev python publicar_banco.py dados/rss.db dados/rss-pub.db
           aws s3 cp dados/rss-pub.db "s3://$BUCKET_PUB/rss.db" --endpoint-url "$R2_ENDPOINT"

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS fonte (
     intervalo_max INTEGER NOT NULL,
     intervalo_atual INTEGER,
     proxima_consulta TEXT,
+    retry_ate TEXT,
     etag TEXT,
     last_modified TEXT,
     ativa INTEGER NOT NULL DEFAULT 1
@@ -77,6 +78,10 @@ CREATE TABLE IF NOT EXISTS consulta_item (
     posicao INTEGER NOT NULL,
     PRIMARY KEY (consulta_id, item_id)
 );
+CREATE TABLE IF NOT EXISTS execucao (
+    agendada_para TEXT PRIMARY KEY,
+    iniciada_em TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS consulta_fonte ON consulta (fonte_id, iniciada_em);
 CREATE INDEX IF NOT EXISTS item_primeira_vez ON item (primeira_vez_visto);
 CREATE INDEX IF NOT EXISTS consulta_item_item ON consulta_item (item_id);
@@ -109,6 +114,8 @@ def abrir_banco(caminho: Path) -> sqlite3.Connection:
     banco.row_factory = sqlite3.Row
     banco.execute("PRAGMA foreign_keys = ON")
     banco.executescript(SCHEMA)
+    if "retry_ate" not in {coluna[1] for coluna in banco.execute("PRAGMA table_info(fonte)")}:
+        banco.execute("ALTER TABLE fonte ADD COLUMN retry_ate TEXT")
     return banco
 
 
@@ -140,11 +147,14 @@ def em_horario_fixo(agora: datetime, horarios: list[str]) -> bool:
 
 
 def fontes_vencidas(
-    banco: sqlite3.Connection, agora: datetime, horarios_fixos: list[str], todas: bool
+    banco: sqlite3.Connection, agora: datetime, horarios_fixos: list[str], todas: bool,
+    agendada: datetime | None = None,
 ) -> list[tuple[sqlite3.Row, str]]:
-    fixo = em_horario_fixo(agora, horarios_fixos)
+    fixo = em_horario_fixo(agendada or agora, horarios_fixos)
     vencidas = []
     for fonte in banco.execute("SELECT * FROM fonte WHERE ativa = 1 ORDER BY id"):
+        if fonte["retry_ate"] and de_iso(fonte["retry_ate"]) > agora:
+            continue
         if todas:
             vencidas.append((fonte, "manual"))
         elif fixo:
@@ -213,7 +223,7 @@ def gravar_bruto(dir_bruto: Path, fonte_id: str, agora: datetime, corpo: bytes) 
 
 def itens_consulta_anterior(banco: sqlite3.Connection, fonte_id: str) -> set[int] | None:
     linha = banco.execute(
-        """SELECT id FROM consulta WHERE fonte_id = ? AND itens > 0
+        """SELECT id FROM consulta WHERE fonte_id = ? AND status_http = 200 AND erro IS NULL
            ORDER BY id DESC LIMIT 1""",
         (fonte_id,),
     ).fetchone()
@@ -234,17 +244,19 @@ def consultar(
     motivo: str,
     agora: datetime,
     dir_bruto: Path,
+    agendada: datetime | None = None,
 ) -> dict:
     cabecalhos = {}
-    if fonte["etag"]:
-        cabecalhos["If-None-Match"] = fonte["etag"]
-    if fonte["last_modified"]:
-        cabecalhos["If-Modified-Since"] = fonte["last_modified"]
+    if motivo != "horario_fixo":
+        if fonte["etag"]:
+            cabecalhos["If-None-Match"] = fonte["etag"]
+        if fonte["last_modified"]:
+            cabecalhos["If-Modified-Since"] = fonte["last_modified"]
 
     registro = {
         "fonte_id": fonte["id"],
         "motivo": motivo,
-        "agendada_para": fonte["proxima_consulta"],
+        "agendada_para": iso(agendada) if agendada else None,
         "iniciada_em": iso(agora),
     }
     inicio = time.monotonic()
@@ -256,21 +268,26 @@ def consultar(
 
     registro.update(status_http=resposta.status_code, duracao_ms=_ms(inicio))
     espera = retry_after(resposta.headers.get("retry-after"), agora)
+    corpo = resposta.content
+    registro["bytes"] = len(corpo)
+    if corpo:
+        registro["arquivo_bruto"] = gravar_bruto(dir_bruto, fonte["id"], agora, corpo)
 
     if resposta.status_code == 304:
+        anteriores = itens_consulta_anterior(banco, fonte["id"])
+        vistos = sorted(anteriores) if anteriores is not None else None
+        if vistos is not None:
+            registro.update(itens=len(vistos), novos=0, em_comum_anterior=len(vistos))
         registro["proximo_intervalo"] = proximo_intervalo(
             fonte["intervalo_atual"], fonte["intervalo_min"], fonte["intervalo_max"],
             janela_min=None, em_comum=None, novos=None, nao_modificado=True,
         )
-        return _encerrar(banco, fonte, registro, agora, espera)
+        return _encerrar(banco, fonte, registro, agora, espera, vistos)
 
     if resposta.status_code != 200:
         registro["erro"] = f"HTTP {resposta.status_code}"
         return _encerrar(banco, fonte, registro, agora, espera)
 
-    corpo = resposta.content
-    registro["bytes"] = len(corpo)
-    registro["arquivo_bruto"] = gravar_bruto(dir_bruto, fonte["id"], agora, corpo)
     feed = feedparser.parse(corpo)
     if not feed.entries and feed.bozo:
         registro["erro"] = f"feed inválido: {feed.get('bozo_exception')}"
@@ -362,8 +379,8 @@ def _encerrar(
             (consulta_id, item_id, posicao),
         )
     banco.execute(
-        "UPDATE fonte SET intervalo_atual = ?, proxima_consulta = ? WHERE id = ?",
-        (intervalo, iso(proxima), fonte["id"]),
+        "UPDATE fonte SET intervalo_atual = ?, proxima_consulta = ?, retry_ate = ? WHERE id = ?",
+        (intervalo, iso(proxima), iso(espera) if espera else None, fonte["id"]),
     )
     banco.commit()
     return {**registro, "proxima_consulta": iso(proxima)}
@@ -376,10 +393,20 @@ def coletar(
     dir_bruto: Path,
     agora: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     todas: bool = False,
+    agendada: datetime | None = None,
 ) -> list[dict]:
+    inicio = agora()
+    if agendada and banco.execute(
+        "SELECT 1 FROM execucao WHERE agendada_para = ?", (iso(agendada),)
+    ).fetchone():
+        return []
     sincronizar_fontes(banco, config["fontes"])
-    vencidas = fontes_vencidas(banco, agora(), config.get("horarios_fixos_utc", []), todas)
-    return [consultar(banco, cliente, f, motivo, agora(), dir_bruto) for f, motivo in vencidas]
+    vencidas = fontes_vencidas(banco, inicio, config.get("horarios_fixos_utc", []), todas, agendada)
+    resultados = [consultar(banco, cliente, f, motivo, agora(), dir_bruto, agendada) for f, motivo in vencidas]
+    if agendada:
+        with banco:
+            banco.execute("INSERT INTO execucao VALUES (?, ?)", (iso(agendada), iso(inicio)))
+    return resultados
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -388,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fontes", type=Path, required=True)
     parser.add_argument("--bruto", type=Path, required=True)
     parser.add_argument("--todas", action="store_true", help="consulta todas as fontes ativas")
+    parser.add_argument("--agendada-para", type=de_iso, help="horário UTC nominal da execução")
     args = parser.parse_args(argv)
 
     config = json.loads(args.fontes.read_text(encoding="utf-8"))
@@ -395,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
     with httpx.Client(
         headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=30
     ) as cliente:
-        resultados = coletar(banco, config, cliente, args.bruto, todas=args.todas)
+        resultados = coletar(banco, config, cliente, args.bruto, todas=args.todas, agendada=args.agendada_para)
     banco.close()
     json.dump(resultados, sys.stdout, ensure_ascii=False, indent=2)
     print()
