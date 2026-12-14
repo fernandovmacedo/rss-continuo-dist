@@ -47,18 +47,25 @@ WITH rss AS (
       AND COALESCE(c.agendada_para, c.iniciada_em) < :fim_piloto
 ),
 comparacao AS (
-    SELECT fonte_id, url, 1 AS rss, 0 AS sitemap FROM rss
+    SELECT fonte_id, url, 1 AS rss, NULL AS origem_data FROM rss
     UNION ALL
-    SELECT fonte_id, url, 0, 1 FROM sitemap_item WHERE dia = :dia
+    SELECT fonte_id, url, 0, {origem_data} FROM sitemap_item WHERE dia = :dia
 ),
 urls AS (
-    SELECT fonte_id, url, MAX(rss) AS rss, MAX(sitemap) AS sitemap
+    SELECT fonte_id, url, MAX(rss) AS rss, MAX(origem_data) AS origem_data,
+           MAX(origem_data IS NOT NULL) AS sitemap
     FROM comparacao GROUP BY fonte_id, url
 )
 SELECT fonte_id, SUM(rss) AS rss, SUM(sitemap) AS sitemap,
        SUM(rss * sitemap) AS em_ambos,
        SUM(rss * (1 - sitemap)) AS apenas_rss,
-       SUM(sitemap * (1 - rss)) AS apenas_sitemap
+       SUM(sitemap * (1 - rss)) AS apenas_sitemap,
+       COUNT(CASE WHEN origem_data = 'publication_date' THEN 1 END) AS sitemap_com_publication_date,
+       COUNT(CASE WHEN origem_data = 'caminho' THEN 1 END) AS sitemap_com_data_no_caminho,
+       COUNT(CASE WHEN origem_data = 'lastmod' THEN 1 END) AS sitemap_com_lastmod,
+       COUNT(CASE WHEN rss = 1 AND origem_data = 'lastmod' THEN 1 END) AS em_ambos_com_lastmod,
+       SUM(rss) - COUNT(CASE WHEN rss = 1 AND origem_data <> 'lastmod' THEN 1 END)
+           AS apenas_rss_sem_lastmod
 FROM urls
 WHERE fonte_id IN (SELECT fonte_id FROM sitemap_item WHERE dia = :dia)
 GROUP BY fonte_id ORDER BY fonte_id
@@ -140,7 +147,11 @@ def agenda(banco: sqlite3.Connection, inicio: datetime, fim: datetime) -> dict:
 def analisar(banco: sqlite3.Connection, inicio: datetime, fim: datetime) -> dict:
     banco.row_factory = sqlite3.Row
     periodo = {"inicio": iso(inicio), "fim": iso(fim)}
-    tem_sitemap = banco.execute("SELECT 1 FROM sqlite_master WHERE name = 'sitemap_item'").fetchone()
+    colunas_sitemap = {coluna["name"] for coluna in banco.execute("PRAGMA table_info(sitemap_item)")}
+    cobertura = COBERTURA_SITEMAP.format(
+        origem_data="origem_data" if "origem_data" in colunas_sitemap else
+        "CASE WHEN fonte_id = 'g1' THEN 'caminho' ELSE 'publication_date' END",
+    )
     dias = []
     dia = inicio.astimezone(BRASILIA).replace(hour=0, minute=0, second=0, microsecond=0)
     while dia < fim:
@@ -151,10 +162,10 @@ def analisar(banco: sqlite3.Connection, inicio: datetime, fim: datetime) -> dict
             "comparacao_rss": linhas(banco, UNIAO_DIARIA, {
                 "inicio": iso(max(dia, inicio)), "fim": iso(min(proximo_dia, fim)),
             }),
-            "cobertura_sitemap": linhas(banco, COBERTURA_SITEMAP, {
+            "cobertura_sitemap": linhas(banco, cobertura, {
                 "dia": str(dia.date()), "inicio_dia": iso(dia), "fim_dia": iso(proximo_dia),
                 "inicio_piloto": periodo["inicio"], "fim_piloto": periodo["fim"],
-            }) if tem_sitemap else [],
+            }) if colunas_sitemap else [],
         })
         dia = proximo_dia
     return {
@@ -166,7 +177,7 @@ def analisar(banco: sqlite3.Connection, inicio: datetime, fim: datetime) -> dict
         "falhas_sitemap": linhas(banco, """
             SELECT fonte_id, iniciada_em, erro FROM sitemap_leitura
             WHERE erro IS NOT NULL ORDER BY iniciada_em, fonte_id
-        """, {}) if tem_sitemap else [],
+        """, {}) if colunas_sitemap else [],
     }
 
 

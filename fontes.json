@@ -41,6 +41,206 @@
       "url": "https://www.poder360.com.br/feed/",
       "intervalo_min": 30,
       "intervalo_max": 180
+    },
+    {
+      "id": "diario-do-grande-abc",
+      "nome": "Diário do Grande ABC",
+      "url": "https://www.dgabc.com.br/rss",
+      "intervalo_min": 60,
+      "intervalo_max": 360,
+      "sitemap": {"url": "https://www.dgabc.com.br/sitemap.xml"}
+    },
+    {
+      "id": "prefeitura-de-contagem",
+      "nome": "Notícias da Prefeitura de Contagem",
+      "url": "https://portal.contagem.mg.gov.br/portal/rss",
+      "intervalo_min": 60,
+      "intervalo_max": 360
+    },
+    {
+      "id": "diario-de-cuiaba",
+      "nome": "Diário de Cuiabá",
+      "url": "https://www.diariodecuiaba.com.br/rss.php",
+      "intervalo_min": 60,
+      "intervalo_max": 360
+    },
+    {
+      "id": "jornal-nd",
+      "nome": "Jornal ND",
+      "url": "https://ndmais.com.br/feed/",
+      "intervalo_min": 60,
+      "intervalo_max": 360,
+      "sitemap": {"url": "https://ndmais.com.br/news-sitemap.xml"}
+    },
+    {
+      "id": "agencia-brasil",
+      "nome": "Agência Brasil",
+      "url": "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml",
+      "intervalo_min": 120,
+      "intervalo_max": 720
+    },
+    {
+      "id": "o-dia",
+      "nome": "O Dia",
+      "url": "https://odia.ig.com.br/_conteudo/ultimas-noticias/rss.xml",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://odia.ig.com.br/sitemap/sitemap-news.xml"}
+    },
+    {
+      "id": "mais-goias",
+      "nome": "Mais Goiás",
+      "url": "https://www.maisgoias.com.br/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://www.maisgoias.com.br/sitemap-news.xml"}
+    },
+    {
+      "id": "o-liberal",
+      "nome": "O Liberal",
+      "url": "https://www.oliberal.com/cmlink/oliberal-com-1.169551",
+      "intervalo_min": 120,
+      "intervalo_max": 720
+    },
+    {
+      "id": "campo-grande-news",
+      "nome": "Campo Grande News",
+      "url": "https://www.campograndenews.com.br/rss/rss.xml",
+      "intervalo_min": 120,
+      "intervalo_max": 720
+    },
+    {
+      "id": "jornal-da-manha",
+      "nome": "Jornal da Manhã",
+      "url": "https://arede.info/rss",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://arede.info/news-sitemap.xml"}
+    },
+    {
+      "id": "estado-de-minas",
+      "nome": "Estado de Minas",
+      "url": "https://www.em.com.br/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://www.em.com.br/sitemap-news.xml"}
+    },
+    {
+      "id": "alagoas-24-horas",
+      "nome": "Alagoas 24 Horas",
+      "url": "https://www.alagoas24horas.com.br/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {
+        "url": "https://www.alagoas24horas.com.br/sitemap_index.xml",
+        "padrao_partes": "/(?:news-sitemap|post-sitemap[0-9]+)\\.xml",
+        "usar_lastmod": true
+      }
+    },
+    {
+      "id": "tribuna-do-parana",
+      "nome": "Tribuna do Paraná",
+      "url": "https://www.tribunapr.com.br/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {
+        "url": "https://www.tribunapr.com.br/sitemap-v2/index.xml",
+        "padrao_indice_diario": "/sitemap-v2/(?:%Y/%m/%d/%Y-%m-%d\\.xml|gnews\\.xml)",
+        "usar_lastmod": true
+      }
+    },
+    {
+      "id": "a-gazeta-do-acre",
+      "nome": "A Gazeta do Acre",
+      "url": "https://agazetadoacre.com/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {
+        "url": "https://agazetadoacre.com/sitemap_index.xml",
+        "padrao_partes": "/(?:news-sitemap|post-sitemap[0-9]+)\\.xml",
+        "usar_lastmod": true
+      }
+    },
+    {
+      "id": "bahia-noticias",
+      "nome": "Bahia Notícias",
+      "url": "https://www.bahianoticias.com.br/principal/rss.xml",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://www.bahianoticias.com.br/api/v1/news-sitemap.php"}
+    },
+    {
+      "id": "jd1-noticias",
+      "nome": "JD1 Notícias",
+      "url": "https://www.jd1noticias.com/feed",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://cdn1.jd1noticias.com/sitemap/posts.xml"}
+    },
+    {
+      "id": "a-critica",
+      "nome": "A Crítica",
+      "url": "https://www.acritica.com/feed/",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://www.acritica.com/sitemap-news.xml"}
+    },
+    {
+      "id": "folha-de-s-paulo",
+      "nome": "Folha de S.Paulo",
+      "url": "https://feeds.folha.uol.com.br/emcimadahora/rss091.xml",
+      "intervalo_min": 120,
+      "intervalo_max": 720
+    },
+    {
+      "id": "tnh1",
+      "nome": "TNH1",
+      "url": "https://www.tnh1.com.br/feed/completo",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {
+        "url": "https://www.tnh1.com.br/sitemapgooglenews.xml",
+        "padrao_partes": "/sitemapgooglenews-news\\.xml"
+      }
+    },
+    {
+      "id": "correio-do-estado",
+      "nome": "Correio do Estado",
+      "url": "https://correiodoestado.com.br/feed",
+      "intervalo_min": 120,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://cdn1.correiodoestado.com.br/sitemap/posts.xml"}
+    },
+    {
+      "id": "roraima-1",
+      "nome": "Roraima 1",
+      "url": "https://roraima1.com.br/feed/",
+      "intervalo_min": 240,
+      "intervalo_max": 720
+    },
+    {
+      "id": "a-tarde",
+      "nome": "A Tarde",
+      "url": "https://atarde.com.br/rss",
+      "intervalo_min": 240,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://atarde.com.br/news-sitemap.xml"}
+    },
+    {
+      "id": "o-globo",
+      "nome": "O Globo",
+      "url": "https://oglobo.globo.com/rss/oglobo",
+      "intervalo_min": 240,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://oglobo.globo.com/sitemap/oglobo/news.xml"}
+    },
+    {
+      "id": "cada-minuto",
+      "nome": "Cada Minuto",
+      "url": "https://www.cadaminuto.com.br/feed.xml",
+      "intervalo_min": 240,
+      "intervalo_max": 720,
+      "sitemap": {"url": "https://www.cadaminuto.com.br/sitemap-news.xml"}
     }
   ]
 }
